@@ -6,6 +6,8 @@
   comments with it while leaving nodes it only passes over in place.
 - Give the context menu icons, shortcuts and sections, and let hosts edit it with
   `contextMenuActions`.
+- Use `material_ui` instead of the Material library deprecated in Flutter 3.50.
+  This requires Flutter 3.47 and a host app that uses `material_ui`.
 
 # 1.0.0
 
