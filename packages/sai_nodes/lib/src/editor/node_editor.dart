@@ -1,12 +1,14 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 import 'package:sai_nodes_core/sai_nodes_core.dart';
 import '../interaction/graph_interaction.dart';
+import '../interaction/graph_menu.dart';
 import '../rendering/graph_painters.dart';
 import '../scene/graph_scene.dart';
 import '../theme/graph_editor_theme.dart';
@@ -48,6 +50,7 @@ class NodeEditor extends StatefulWidget {
     this.frameBuilder,
     this.commentBuilder,
     this.contextMenuBuilder,
+    this.contextMenuActions,
     this.overlays = const [],
     this.onCreateNode,
     this.onError,
@@ -59,6 +62,7 @@ class NodeEditor extends StatefulWidget {
     this.showMinimap = true,
     this.snapToGrid = false,
     this.gridSize = 24,
+    this.connectionSnapDistance = 32,
     this.connectionLabel,
     this.captureFragment,
     this.pasteFragment,
@@ -74,6 +78,14 @@ class NodeEditor extends StatefulWidget {
   final Widget Function(BuildContext, GraphComment)? commentBuilder;
   final Future<void> Function(BuildContext, GraphPoint, GraphScene)?
   contextMenuBuilder;
+
+  /// Edits the built-in context menu: hosts may relabel, reorder, drop or add
+  /// actions. Ignored when [contextMenuBuilder] replaces the menu.
+  final List<GraphMenuAction> Function(
+    GraphMenuTarget target,
+    List<GraphMenuAction> actions,
+  )?
+  contextMenuActions;
   final List<Widget> overlays;
   final Future<GraphNode?> Function(GraphNodePickerRequest)? onCreateNode;
   final ValueChanged<String>? onError;
@@ -82,6 +94,10 @@ class NodeEditor extends StatefulWidget {
   final ConnectionRouting routing;
   final bool virtualize, showMinimap, snapToGrid;
   final double overscan, gridSize;
+
+  /// How near the pointer must be, in viewport pixels, for a dragged connection
+  /// to snap to a compatible port. Zero disables snapping.
+  final double connectionSnapDistance;
   final String? Function(GraphConnection)? connectionLabel;
 
   /// Host payload and dependency handling shared by shortcuts and context menus.
@@ -238,6 +254,63 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
     return null;
   }
 
+  ResolvedPort? _resolvedPort(PortRef ref) => controller
+      .resolution
+      .structures[controller.activeSpaceId]?[ref.nodeId]
+      ?.port(ref.portId);
+
+  bool _compatible(PortRef fixedRef, ResolvedPort fixed, PortRef ref) {
+    final port = _resolvedPort(ref);
+    if (port == null ||
+        ref.nodeId == fixedRef.nodeId ||
+        port.direction == fixed.direction ||
+        port.kind != fixed.kind ||
+        port.maxConnections == 0) {
+      return false;
+    }
+    if (port.kind == GraphPortKind.control) return true;
+    final output = fixed.direction == GraphPortDirection.output ? fixed : port;
+    final input = identical(output, fixed) ? port : fixed;
+    return controller.resolver.types.canConnect(
+      outputType: output.dataType,
+      inputType: input.dataType,
+    );
+  }
+
+  /// Ports that can finish the connection being dragged.
+  Map<PortRef, GraphPoint> _connectionTargets(PortRef fixedRef) {
+    final fixed = _resolvedPort(fixedRef);
+    if (fixed == null) return const {};
+    return {
+      for (final node in scene.nodes.values)
+        for (final port in node.structure?.ports ?? const <ResolvedPort>[])
+          if (PortRef(nodeId: node.node.id, portId: port.id) case final ref
+              when _compatible(fixedRef, fixed, ref))
+            ref: node.geometry.ports[port.id]!,
+    };
+  }
+
+  /// The nearest compatible port. An identical type wins over a merely accepted
+  /// one (such as `any`) unless the pointer is directly on the latter.
+  PortRef? _snapTarget(PortRef fixedRef, GraphPoint world) {
+    final fixed = _resolvedPort(fixedRef);
+    if (fixed == null || widget.connectionSnapDistance <= 0) return null;
+    final zoom = controller.camera.zoom;
+    PortRef? best;
+    var bestScore = double.infinity;
+    for (final entry in _connectionTargets(fixedRef).entries) {
+      final distance = entry.value.distanceTo(world) * zoom;
+      if (distance > widget.connectionSnapDistance) continue;
+      final exact = _resolvedPort(entry.key)!.dataType == fixed.dataType;
+      final score = distance + (exact || distance <= 8 ? 0 : 16);
+      if (score < bestScore) {
+        best = entry.key;
+        bestScore = score;
+      }
+    }
+    return best;
+  }
+
   void _start(GraphInteraction interaction) {
     _interaction = interaction;
     _lastScroll = null;
@@ -354,7 +427,7 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
       );
       return;
     }
-    for (final frame in scene.space.frames.values.toList().reversed) {
+    for (final frame in _framesFrontToBack) {
       if (!frame.bounds.contains(world)) continue;
       if (world.x > frame.bounds.right - 12 &&
           world.y > frame.bounds.bottom - 12) {
@@ -367,7 +440,7 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
       if (world.y < frame.bounds.top + 28) {
         _focus.requestFocus();
         controller.select(GraphSelection(frames: {frame.id}));
-        _start(GraphDraggingFrame(frame.id, world));
+        _start(GraphDraggingFrame(frame.id, world, _frameContents(frame)));
         return;
       }
     }
@@ -482,6 +555,7 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
           () => controller.moveFrameWithMembers(
             interaction.frameId,
             delta,
+            contents: interaction.contents,
             coalesceKey: interaction.session,
           ),
         );
@@ -640,6 +714,9 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
               (scene.hitConnection(world) != null ||
                   scene.space.comments.values.any(
                     (comment) => comment.bounds.contains(world),
+                  ) ||
+                  scene.space.frames.values.any(
+                    (frame) => _frameHeaderContains(frame, world),
                   )))) {
         final now = DateTime.now();
         if (_lastTapPosition != null &&
@@ -665,11 +742,13 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
   ) async {
     final sid = controller.activeSpaceId;
     if (sid == null) return;
-    final fixed = controller
-        .resolution
-        .structures[sid]?[interaction.fixed.nodeId]
-        ?.port(interaction.fixed.portId);
+    final fixed = _resolvedPort(interaction.fixed);
     if (fixed == null) return;
+    final snapped = _snapTarget(interaction.fixed, point);
+    if (snapped != null) {
+      _perform(() => _connect(interaction, snapped, sid, fixed));
+      return;
+    }
     final hit = _hitPort(point);
     if (hit != null) {
       final target = PortRef(nodeId: hit.$1.node.id, portId: hit.$2.id);
@@ -760,11 +839,29 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
             from: from,
             to: to,
           );
+    // A port that holds one connection takes the new one in place of the old.
+    final replaced = <String>{
+      for (final ref in [from, to])
+        if (_resolvedPort(ref)?.maxConnections == 1)
+          ...?controller.indexes[sid]?.connectionIdsByPort[ref],
+    }..remove(interaction.connectionId);
+    final space = controller.document.spaces[sid];
+    final duplicate = replaced
+        .map((id) => space?.connections[id])
+        .any((edge) => edge?.from == from && edge?.to == to);
+    if (duplicate && interaction.connectionId == null) return;
+    void apply(GraphTransaction tx) {
+      if (replaced.isNotEmpty) {
+        tx.execute(RemoveConnectionsCommand(sid, replaced));
+      }
+      tx.execute(command);
+    }
+
     if (transaction != null) {
-      transaction.execute(command);
+      apply(transaction);
     } else {
-      controller.execute(
-        command,
+      controller.transaction(
+        apply,
         label: interaction.connectionId == null ? 'Connect ports' : 'Reconnect',
       );
     }
@@ -1007,6 +1104,11 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
       );
       return;
     }
+    for (final frame in _framesFrontToBack) {
+      if (!_frameHeaderContains(frame, point)) continue;
+      _renameFrame(sid, frame);
+      return;
+    }
     for (final comment in scene.space.comments.values) {
       if (comment.bounds.contains(point)) {
         unawaited(
@@ -1024,6 +1126,50 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
     }
   }
 
+  /// Smaller frames sit in front, so a frame nested in another stays reachable.
+  List<GraphFrame> get _framesFrontToBack =>
+      [...scene.space.frames.values]..sort(
+        (a, b) => (a.bounds.width * a.bounds.height).compareTo(
+          b.bounds.width * b.bounds.height,
+        ),
+      );
+
+  /// Everything a frame carries along: members, nested frames and comments.
+  GraphSelection _frameContents(GraphFrame frame) {
+    bool inside(GraphRect bounds) =>
+        frame.bounds.contains(GraphPoint(bounds.left, bounds.top)) &&
+        frame.bounds.contains(GraphPoint(bounds.right, bounds.bottom));
+    final nested = [
+      for (final other in scene.space.frames.values)
+        if (other.id != frame.id && inside(other.bounds)) other,
+    ];
+    return GraphSelection(
+      nodes: {
+        ...frame.memberNodeIds,
+        for (final other in nested) ...other.memberNodeIds,
+      },
+      frames: nested.map((other) => other.id),
+      comments: [
+        for (final comment in scene.space.comments.values)
+          if (inside(comment.bounds)) comment.id,
+      ],
+    );
+  }
+
+  bool _frameHeaderContains(GraphFrame frame, GraphPoint point) =>
+      frame.bounds.contains(point) && point.y < frame.bounds.top + 28;
+
+  void _renameFrame(String sid, GraphFrame frame) => unawaited(
+    _editText('Frame title', frame.title, (value) {
+      final current = controller.document.spaces[sid]?.frames[frame.id];
+      if (current == null) return;
+      controller.execute(
+        UpdateFrameCommand(sid, current.copyWith(title: value)),
+        label: 'Rename frame',
+      );
+    }),
+  );
+
   Future<void> _contextMenu(Offset local, Offset global) async {
     final point = _world(local), sid = controller.activeSpaceId;
     if (sid == null) return;
@@ -1036,15 +1182,135 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
           point,
           tolerance: 10 / controller.camera.zoom,
         );
-    final frame = scene.space.frames.values
+    final frame = _framesFrontToBack
         .where((frame) => frame.bounds.contains(point))
-        .lastOrNull;
+        .firstOrNull;
     if (node != null && !controller.selection.nodes.contains(node.node.id)) {
       controller.select(GraphSelection(nodes: {node.node.id}));
     } else if (node == null && edge != null) {
       controller.select(GraphSelection(connections: {edge.connection.id}));
+    } else if (node == null &&
+        frame != null &&
+        _frameHeaderContains(frame, point)) {
+      controller.select(GraphSelection(frames: {frame.id}));
     }
-    final action = await showMenu<String>(
+    final apple =
+        defaultTargetPlatform == TargetPlatform.macOS ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+    String shortcut(String key) => apple ? '⌘$key' : 'Ctrl+$key';
+    final defaults = [
+      if (edge != null && widget.onCreateNode != null)
+        const GraphMenuAction(
+          id: 'splice',
+          label: 'Insert node into connection',
+          icon: Icons.add_link,
+        ),
+      if (widget.onCreateNode != null)
+        const GraphMenuAction(id: 'create', label: 'Add node', icon: Icons.add),
+      if (node != null) ...const [
+        GraphMenuAction(
+          id: 'rename',
+          label: 'Rename node',
+          icon: Icons.edit_outlined,
+          section: 1,
+        ),
+        GraphMenuAction(
+          id: 'disconnect',
+          label: 'Disconnect node',
+          icon: Icons.link_off,
+          section: 1,
+        ),
+      ],
+      if (edge != null) ...const [
+        GraphMenuAction(
+          id: 'label',
+          label: 'Edit connection label',
+          icon: Icons.label_outline,
+          section: 1,
+        ),
+        GraphMenuAction(
+          id: 'reset-route',
+          label: 'Reset route',
+          icon: Icons.timeline,
+          section: 1,
+        ),
+      ],
+      if (edge != null && edge.presentation.waypoints.isNotEmpty)
+        const GraphMenuAction(
+          id: 'remove-waypoint',
+          label: 'Remove nearest waypoint',
+          icon: Icons.wrong_location_outlined,
+          section: 1,
+        ),
+      if (frame != null) ...const [
+        GraphMenuAction(
+          id: 'rename-frame',
+          label: 'Rename frame',
+          icon: Icons.edit_outlined,
+          section: 2,
+        ),
+        GraphMenuAction(
+          id: 'fit-frame',
+          label: 'Fit frame to members',
+          icon: Icons.fit_screen_outlined,
+          section: 2,
+        ),
+        GraphMenuAction(
+          id: 'auto-fit',
+          label: 'Toggle frame auto-fit',
+          icon: Icons.aspect_ratio,
+          section: 2,
+        ),
+      ],
+      if (controller.selection.nodes.isNotEmpty)
+        const GraphMenuAction(
+          id: 'frame',
+          label: 'Frame selection',
+          icon: Icons.select_all,
+          section: 3,
+        ),
+      const GraphMenuAction(
+        id: 'comment',
+        label: 'Add comment',
+        icon: Icons.sticky_note_2_outlined,
+        section: 3,
+      ),
+      if (!controller.selection.isEmpty)
+        GraphMenuAction(
+          id: 'copy',
+          label: 'Copy selection',
+          icon: Icons.copy,
+          shortcut: shortcut('C'),
+          section: 4,
+        ),
+      GraphMenuAction(
+        id: 'paste',
+        label: 'Paste',
+        icon: Icons.paste,
+        shortcut: shortcut('V'),
+        section: 4,
+      ),
+      if (!controller.selection.isEmpty)
+        const GraphMenuAction(
+          id: 'delete',
+          label: 'Delete selection',
+          icon: Icons.delete_outline,
+          shortcut: 'Del',
+          section: 5,
+        ),
+    ];
+    final actions =
+        widget.contextMenuActions?.call(
+          GraphMenuTarget(
+            position: point,
+            nodeId: node?.node.id,
+            connectionId: edge?.connection.id,
+            frameId: frame?.id,
+          ),
+          defaults,
+        ) ??
+        defaults;
+    final action = await showMenu<GraphMenuAction>(
       context: context,
       position: RelativeRect.fromLTRB(
         global.dx,
@@ -1053,59 +1319,19 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
         global.dy,
       ),
       items: [
-        if (edge != null && widget.onCreateNode != null)
-          const PopupMenuItem(
-            value: 'splice',
-            child: Text('Insert node into connection'),
-          ),
-        if (widget.onCreateNode != null)
-          const PopupMenuItem(value: 'create', child: Text('Add node')),
-        if (node != null)
-          const PopupMenuItem(value: 'rename', child: Text('Rename node')),
-        if (node != null)
-          const PopupMenuItem(
-            value: 'disconnect',
-            child: Text('Disconnect node'),
-          ),
-        if (edge != null)
-          const PopupMenuItem(
-            value: 'label',
-            child: Text('Edit connection label'),
-          ),
-        if (edge != null)
-          const PopupMenuItem(value: 'reset-route', child: Text('Reset route')),
-        if (edge != null && edge.presentation.waypoints.isNotEmpty)
-          const PopupMenuItem(
-            value: 'remove-waypoint',
-            child: Text('Remove nearest waypoint'),
-          ),
-        if (frame != null)
-          const PopupMenuItem(
-            value: 'rename-frame',
-            child: Text('Rename frame'),
-          ),
-        if (frame != null)
-          const PopupMenuItem(
-            value: 'fit-frame',
-            child: Text('Fit frame to members'),
-          ),
-        if (frame != null)
-          const PopupMenuItem(
-            value: 'auto-fit',
-            child: Text('Toggle frame auto-fit'),
-          ),
-        if (!controller.selection.isEmpty)
-          const PopupMenuItem(value: 'copy', child: Text('Copy selection')),
-        const PopupMenuItem(value: 'paste', child: Text('Paste')),
-        if (controller.selection.nodes.isNotEmpty)
-          const PopupMenuItem(value: 'frame', child: Text('Frame selection')),
-        const PopupMenuItem(value: 'comment', child: Text('Add comment')),
-        if (!controller.selection.isEmpty)
-          const PopupMenuItem(value: 'delete', child: Text('Delete selection')),
+        for (final (index, action) in actions.indexed) ...[
+          if (index > 0 && actions[index - 1].section != action.section)
+            const PopupMenuDivider(height: 1),
+          _GraphMenuItem(action),
+        ],
       ],
     );
     if (!mounted) return;
-    switch (action) {
+    if (action?.onSelected case final onSelected?) {
+      onSelected();
+      return;
+    }
+    switch (action?.id) {
       case 'splice':
         final picked = await widget.onCreateNode!(
           GraphNodePickerRequest(
@@ -1200,16 +1426,7 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
           ),
         );
       case 'rename-frame':
-        unawaited(
-          _editText(
-            'Frame title',
-            frame!.title,
-            (value) => controller.execute(
-              UpdateFrameCommand(sid, frame.copyWith(title: value)),
-              label: 'Rename frame',
-            ),
-          ),
-        );
+        _renameFrame(sid, frame!);
       case 'fit-frame':
         _perform(
           () => controller.fitFrame(
@@ -1495,8 +1712,15 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
         }
         _contents.removeWhere((id, _) => !current.nodes.containsKey(id));
         final interaction = _interaction;
-        GraphPoint? fixed;
+        GraphPoint? fixed, snapped;
+        var targets = const <PortRef, GraphPoint>{};
         if (interaction is GraphConnecting) {
+          final target = _snapTarget(
+            interaction.fixed,
+            camera.viewportToWorld(_pointer),
+          );
+          targets = _connectionTargets(interaction.fixed);
+          snapped = targets[target];
           fixed = current
               .nodes[interaction.fixed.nodeId]
               ?.geometry
@@ -1554,7 +1778,7 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
                             ),
                           ),
                         ),
-                        for (final frame in current.space.frames.values)
+                        for (final frame in _framesFrontToBack.reversed)
                           if (frame.bounds.isValid &&
                               frame.bounds.overlaps(
                                 graphViewport(_size, camera),
@@ -1739,9 +1963,10 @@ class NodeEditorState extends State<NodeEditor> with TickerProviderStateMixin {
                                 from: fixed,
                                 to: fixed == null
                                     ? null
-                                    : controller.camera.viewportToWorld(
-                                        _pointer,
-                                      ),
+                                    : snapped ??
+                                          camera.viewportToWorld(_pointer),
+                                targets: targets.values,
+                                snapped: snapped != null,
                               ),
                             ),
                           ),
@@ -2049,4 +2274,38 @@ class _MinimapPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_MinimapPainter old) => true;
+}
+
+class _GraphMenuItem extends PopupMenuItem<GraphMenuAction> {
+  _GraphMenuItem(GraphMenuAction action)
+    : super(
+        value: action,
+        height: 32,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        child: Builder(
+          builder: (context) {
+            final faded = IconTheme.of(context).color?.withValues(alpha: .7);
+            return Row(
+              children: [
+                SizedBox(
+                  width: 26,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Icon(action.icon, size: 16, color: faded),
+                  ),
+                ),
+                Expanded(child: Text(action.label)),
+                if (action.shortcut case final shortcut?)
+                  Padding(
+                    padding: const EdgeInsets.only(left: 24),
+                    child: Text(
+                      shortcut,
+                      style: TextStyle(fontSize: 11, color: faded),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
+      );
 }

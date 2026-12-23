@@ -4,9 +4,11 @@ An immutable graph editing framework with separate Dart and Flutter packages.
 The 0.x editor API and its saved formats have been removed. There are no aliases,
 legacy decoders or migration helpers.
 
-Stable release: **1.0.0**, requiring Dart 3.12 or later within 3.x. Add `sai_nodes:
-^1.0.0` to a Flutter host, or `sai_nodes_core: ^1.0.0` for Dart-only authoring.
-See [release notes](docs/releases/1.0.0.md) before upgrading from 0.x.
+Stable release: **1.1.0**. `sai_nodes` requires Flutter 3.47 and uses `material_ui`;
+`sai_nodes_core` requires Dart 3.12 or later within 3.x. Add `sai_nodes:
+^1.1.0` to a Flutter host, or `sai_nodes_core: ^1.1.0` for Dart-only authoring.
+See the [1.1.0 release notes](docs/releases/1.1.0.md), and the
+[1.0.0 notes](docs/releases/1.0.0.md) before upgrading from 0.x.
 
 **[Open the interactive playground](https://saitatter.github.io/sai_nodes/)** —
 seven editable examples covering visual scripting, workflows, shaders, dataflow,

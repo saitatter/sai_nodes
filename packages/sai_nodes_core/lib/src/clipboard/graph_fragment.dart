@@ -347,9 +347,12 @@ extension GraphEditingOperations on GraphController {
     );
   }
 
+  /// Moves a frame with its members, or with an explicit set of [contents]
+  /// that may also hold nested frames and comments.
   void moveFrameWithMembers(
     String id,
     GraphPoint delta, {
+    GraphSelection? contents,
     Object? coalesceKey,
   }) {
     final sid = activeSpaceId, space = activeSpace;
@@ -365,9 +368,29 @@ extension GraphEditingOperations on GraphController {
             frame.copyWith(bounds: frame.bounds.translate(delta)),
           ),
         );
+        for (final other in contents?.frames ?? const <String>{}) {
+          final nested = space.frames[other];
+          if (nested == null || other == id) continue;
+          tx.execute(
+            UpdateFrameCommand(
+              sid,
+              nested.copyWith(bounds: nested.bounds.translate(delta)),
+            ),
+          );
+        }
+        for (final other in contents?.comments ?? const <String>{}) {
+          final comment = space.comments[other];
+          if (comment == null) continue;
+          tx.execute(
+            UpdateCommentCommand(
+              sid,
+              comment.copyWith(bounds: comment.bounds.translate(delta)),
+            ),
+          );
+        }
         tx.execute(
           MoveNodesCommand(sid, {
-            for (final id in frame.memberNodeIds)
+            for (final id in contents?.nodes ?? frame.memberNodeIds)
               id:
                   (space.nodePresentations[id]?.position ?? GraphPoint.zero) +
                   delta,

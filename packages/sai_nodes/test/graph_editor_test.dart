@@ -1,6 +1,6 @@
 import 'dart:async';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sai_nodes/sai_nodes.dart';
@@ -504,6 +504,272 @@ void main() {
       await tester.pump();
       expect(graph.activeSpace!.nodes.length, 2);
       expect(graph.activeSpace!.connections, isEmpty);
+    },
+  );
+  Offset port(WidgetTester tester, String id) =>
+      tester.getCenter(find.byKey(ValueKey('port:$id')));
+  testWidgets('a dragged connection snaps to a nearby compatible port', (
+    tester,
+  ) async {
+    final graph = fixture();
+    addTearDown(graph.dispose);
+    await mount(tester, graph);
+    final start = port(tester, 'a:value.out');
+    final target = port(tester, 'b:value.in');
+    await tester.dragFrom(start, target + const Offset(-20, 18) - start);
+    await tester.pumpAndSettle();
+    final edge = graph.activeSpace!.connections.values.single;
+    expect(edge.from, const PortRef(nodeId: 'a', portId: 'value.out'));
+    expect(edge.to, const PortRef(nodeId: 'b', portId: 'value.in'));
+    graph.undo();
+    await tester.pump();
+    await tester.dragFrom(start, target + const Offset(-60, 60) - start);
+    await tester.pumpAndSettle();
+    expect(graph.activeSpace!.connections, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('snapping prefers an identical type over an accepting one', (
+    tester,
+  ) async {
+    ResolvedPort data(String id, GraphPortDirection direction, String type) =>
+        ResolvedPort(
+          id: id,
+          direction: direction,
+          kind: GraphPortKind.data,
+          dataType: type,
+          label: id,
+        );
+    final registry = NodeDefinitionRegistry()
+      ..register(
+        DeclarativeNodeDefinition(
+          type: 'source',
+          displayName: 'Source',
+          ports: [
+            StaticPortFamily([
+              data('out', GraphPortDirection.output, 'core.number'),
+            ]),
+          ],
+        ),
+      )
+      ..register(
+        DeclarativeNodeDefinition(
+          type: 'sink',
+          displayName: 'Sink',
+          ports: [
+            StaticPortFamily([
+              data('text', GraphPortDirection.input, 'core.string'),
+              data('any', GraphPortDirection.input, 'core.any'),
+              data('number', GraphPortDirection.input, 'core.number'),
+            ]),
+          ],
+        ),
+      );
+    final graph = GraphController(
+      document: GraphDocument(
+        id: 'd',
+        spaces: {
+          'main': GraphSpace(
+            id: 'main',
+            nodes: {
+              'a': GraphNode(id: 'a', type: 'source'),
+              'b': GraphNode(id: 'b', type: 'sink'),
+            },
+            nodePresentations: {
+              'a': NodePresentation(
+                nodeId: 'a',
+                position: const GraphPoint(50, 60),
+              ),
+              'b': NodePresentation(
+                nodeId: 'b',
+                position: const GraphPoint(450, 60),
+              ),
+            },
+          ),
+        },
+      ),
+      resolver: GraphResolver(
+        definitions: registry,
+        types: GraphTypeSystem.core(),
+      ),
+    );
+    addTearDown(graph.dispose);
+    await mount(tester, graph);
+    final start = port(tester, 'a:out');
+    Future<String> drop(Offset at) async {
+      await tester.dragFrom(start, at - start);
+      await tester.pumpAndSettle();
+      final id = graph.activeSpace!.connections.values.last.to.portId;
+      graph.undo();
+      await tester.pump();
+      return id;
+    }
+
+    final any = port(tester, 'b:any'), number = port(tester, 'b:number');
+    expect(await drop(Offset(any.dx, (any.dy + number.dy) / 2 - 2)), 'number');
+    expect(await drop(any), 'any');
+    // The nearest port has another type, so the closest compatible one wins.
+    expect(await drop(port(tester, 'b:text') + const Offset(0, 8)), 'any');
+  });
+  testWidgets('a new connection replaces the one a single port holds', (
+    tester,
+  ) async {
+    final graph = fixture();
+    addTearDown(graph.dispose);
+    graph.execute(
+      AddNodeCommand(
+        'main',
+        GraphNode(id: 'c', type: 'number', data: {'value': 3}),
+        presentation: NodePresentation(
+          nodeId: 'c',
+          position: const GraphPoint(50, 300),
+        ),
+      ),
+    );
+    await mount(tester, graph);
+    final target = port(tester, 'b:value.in');
+    for (final source in ['a', 'c']) {
+      final start = port(tester, '$source:value.out');
+      await tester.dragFrom(start, target - start);
+      await tester.pumpAndSettle();
+    }
+    expect(graph.activeSpace!.connections.values.single.from.nodeId, 'c');
+    graph.undo();
+    expect(graph.activeSpace!.connections.values.single.from.nodeId, 'a');
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets('moving a frame carries nested frames and comments', (
+    tester,
+  ) async {
+    final graph = fixture();
+    addTearDown(graph.dispose);
+    graph.transaction((tx) {
+      for (final (id, bounds) in const [
+        ('inner', GraphRect(40, 45, 280, 190)),
+        ('outer', GraphRect(10, 5, 380, 300)),
+      ]) {
+        tx.execute(
+          CreateFrameCommand(
+            'main',
+            GraphFrame(
+              id: id,
+              title: id,
+              bounds: bounds,
+              metadata: {'membership': 'contains'},
+            ),
+          ),
+        );
+      }
+      tx.execute(
+        CreateCommentCommand(
+          'main',
+          GraphComment(
+            id: 'note',
+            bounds: const GraphRect(40, 250, 100, 40),
+            text: 'n',
+          ),
+        ),
+      );
+    }, label: 'Seed');
+    await mount(tester, graph);
+    // The inner frame stays reachable although the outer one was added later.
+    await tester.tapAt(const Offset(300, 50));
+    await tester.pump();
+    expect(graph.selection.frames, {'inner'});
+    await tester.dragFrom(const Offset(300, 12), const Offset(0, 60));
+    await tester.pumpAndSettle();
+    final space = graph.activeSpace!;
+    expect(space.frames['outer']!.bounds.top, 65);
+    expect(space.frames['inner']!.bounds.top, 105);
+    expect(space.frames['inner']!.memberNodeIds, {'a'});
+    expect(space.comments['note']!.bounds.top, 310);
+    expect(space.nodePresentations['a']!.position, const GraphPoint(50, 120));
+  });
+  testWidgets('hosts can edit the context menu', (tester) async {
+    final graph = fixture();
+    addTearDown(graph.dispose);
+    GraphMenuTarget? target;
+    var custom = 0;
+    await tester.binding.setSurfaceSize(const Size(900, 650));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: NodeEditor(
+            controller: graph,
+            contextMenuActions: (value, actions) {
+              target = value;
+              return [
+                for (final action in actions)
+                  if (action.id == 'frame')
+                    action.copyWith(
+                      label: 'Group nodes',
+                      onSelected: () => custom++,
+                    )
+                  else if (action.id != 'comment')
+                    action,
+              ];
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    final node = tester.getCenter(find.byKey(const ValueKey('node:a')));
+    await tester.tapAt(node, buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    expect(target?.nodeId, 'a');
+    expect(find.text('Add comment'), findsNothing);
+    await tester.tap(find.text('Group nodes'));
+    await tester.pumpAndSettle();
+    expect(custom, 1);
+    expect(graph.activeSpace!.frames, isEmpty);
+    await tester.tapAt(node, buttons: kSecondaryButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete selection'));
+    await tester.pumpAndSettle();
+    expect(graph.activeSpace!.nodes.keys, ['b']);
+  });
+  testWidgets(
+    'frames rename by double click and do not collect nodes on the way',
+    (tester) async {
+      final graph = fixture();
+      addTearDown(graph.dispose);
+      graph.execute(
+        CreateFrameCommand(
+          'main',
+          GraphFrame(
+            id: 'f',
+            title: 'Old',
+            bounds: const GraphRect(20, 10, 320, 240),
+            metadata: {'membership': 'contains'},
+          ),
+        ),
+      );
+      await mount(tester, graph);
+      expect(graph.activeSpace!.frames['f']!.memberNodeIds, {'a'});
+      final gesture = await tester.startGesture(const Offset(200, 20));
+      await gesture.moveBy(const Offset(400, 0));
+      await tester.pump();
+      await gesture.moveBy(const Offset(0, 300));
+      await gesture.up();
+      await tester.pumpAndSettle();
+      expect(
+        graph.activeSpace!.nodePresentations['b']!.position,
+        const GraphPoint(450, 60),
+      );
+      expect(
+        graph.activeSpace!.nodePresentations['a']!.position,
+        const GraphPoint(450, 360),
+      );
+      graph.undo();
+      await tester.pump();
+      await tester.tapAt(const Offset(200, 20));
+      await tester.tapAt(const Offset(200, 20));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField).last, 'Alerts');
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      expect(graph.activeSpace!.frames['f']!.title, 'Alerts');
     },
   );
   testWidgets(

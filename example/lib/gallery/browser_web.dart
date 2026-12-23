@@ -1,5 +1,5 @@
 import 'dart:js_interop';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:web/web.dart' as web;
 
 @JS('saiGallery.renderShader')

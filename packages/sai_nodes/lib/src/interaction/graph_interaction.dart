@@ -42,8 +42,11 @@ final class GraphDraggingWaypoint extends GraphInteraction {
 }
 
 final class GraphDraggingFrame extends GraphInteraction {
-  GraphDraggingFrame(this.frameId, this.origin);
+  GraphDraggingFrame(this.frameId, this.origin, this.contents);
   final String frameId;
+
+  /// Contents when the drag began, so nodes passed on the way stay in place.
+  final GraphSelection contents;
   GraphPoint origin;
   final Object session = Object();
 }

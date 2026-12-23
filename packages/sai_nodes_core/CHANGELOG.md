@@ -1,3 +1,8 @@
+# 1.1.0
+
+- Let `moveFrameWithMembers` move explicit contents, including nested frames and
+  comments.
+
 # 1.0.0
 
 - Add immutable documents with unified connections, explicit presentations,
