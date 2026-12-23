@@ -1,4 +1,4 @@
-# Unreleased
+# 1.1.0
 
 - Let `moveFrameWithMembers` move explicit contents, including nested frames and
   comments.

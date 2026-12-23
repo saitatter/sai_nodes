@@ -1,4 +1,4 @@
-﻿# Unreleased
+﻿# 1.1.0
 
 - Snap dragged connections to the nearest compatible port, highlight ports that
   accept the connection, and replace the connection of a single-connection port.
