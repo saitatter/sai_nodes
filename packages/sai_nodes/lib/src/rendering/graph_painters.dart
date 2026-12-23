@@ -307,21 +307,48 @@ final class GraphExecutionPainter extends CustomPainter {
 }
 
 final class GraphInteractionPainter extends CustomPainter {
-  GraphInteractionPainter(this.camera, this.theme, {this.from, this.to});
+  GraphInteractionPainter(
+    this.camera,
+    this.theme, {
+    this.from,
+    this.to,
+    this.targets = const [],
+    this.snapped = false,
+  });
   final GraphCamera camera;
   final GraphEditorTheme theme;
   final GraphPoint? from, to;
+
+  /// Ports that accept the connection being dragged.
+  final Iterable<GraphPoint> targets;
+
+  /// Whether [to] is a port rather than the pointer.
+  final bool snapped;
   @override
   void paint(Canvas canvas, Size size) {
     if (from == null || to == null) return;
     canvas.save();
     graphTransform(canvas, camera);
+    final halo = Paint()..color = theme.selected.withValues(alpha: .22);
+    for (final target in targets) {
+      canvas.drawCircle(graphOffset(target), 10, halo);
+    }
+    if (snapped) {
+      canvas.drawCircle(
+        graphOffset(to!),
+        11,
+        Paint()
+          ..color = theme.selected
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5,
+      );
+    }
     canvas.drawPath(
       connectionPath(const ConnectionGeometryEngine().compute(from!, to!)),
       Paint()
         ..color = theme.selected
         ..style = PaintingStyle.stroke
-        ..strokeWidth = 2,
+        ..strokeWidth = snapped ? 3 : 2,
     );
     canvas.restore();
   }

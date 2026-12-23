@@ -48,12 +48,16 @@ fields; custom field builders may expose resource selectors and inspectors.
 
 Canvas shortcuts include Ctrl/Cmd+A/C/X/V/D, Undo/Redo, Delete, arrow navigation
 and F to focus. Editable text keeps its own shortcuts. Middle drag or Space+drag
-pans; wheel zoom anchors to the pointer; Shift+wheel pans. Port drag connects;
-dragging an occupied input reroutes its connection. Double click an edge to add
+pans; wheel zoom anchors to the pointer; Shift+wheel pans. Port drag connects:
+ports that accept the connection are highlighted, and within
+`connectionSnapDistance` viewport pixels the wire snaps to the nearest one,
+preferring an identical data type. Dropping on a port that holds one connection
+replaces it; dragging an occupied input reroutes its connection. Double click an edge to add
 a waypoint, drag selected waypoints to move them, and use the context menu to
 remove a waypoint/reset its route/edit its label. Double click a header to
-collapse, or a comment to edit. Context actions create frames/comments or splice
-a picked node into an edge. Resize using entity lower-right corners. Frame
+collapse, a frame title to rename, or a comment to edit. Context actions create frames/comments or splice
+a picked node into an edge; `contextMenuActions` lets a host relabel, remove or
+add actions. Moving a frame carries its members, nested frames and comments. Resize using entity lower-right corners. Frame
 metadata can set `membership: contains`; `autoFit` follows member geometry with
 optional nonnegative `padding` metadata (default 24).
 
